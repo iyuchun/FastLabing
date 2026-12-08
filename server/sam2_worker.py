@@ -3,7 +3,8 @@
 
 协议与 sam3_worker.py 一致，按行收发 JSON：
   输入: {"type":"track","reqId":1,"framesDir":"...","startFrame":1,"count":30,
-         "totalFrames":1010,"box":{"x":0,"y":0,"w":100,"h":100},"id":1,"fillMissing":true}
+         "totalFrames":1010,"box":{"x":0,"y":0,"w":100,"h":100},"id":1,"fillMissing":true,
+         "seedMask":[[x,y],...],"negBoxes":[{"x":0,"y":0,"w":10,"h":10},...]}
   输出: {"type":"ready"} / {"type":"status","message":"..."}
          {"type":"progress","reqId":1,"done":5,"total":30}
          {"type":"result","reqId":1,"boxes":[{"frame":1,"x":0,"y":0,"w":100,"h":100}, ...]}
@@ -34,7 +35,10 @@ sys.stdout = sys.stderr
 import numpy as np  # noqa: E402
 from PIL import Image  # noqa: E402
 
+from mask_utils import mask_to_polygon, polygon_to_mask, dilate_mask  # noqa: E402
+
 _predictor = None
+_image_predictor = None
 
 
 def send(obj):
@@ -62,8 +66,52 @@ def get_predictor():
     return _predictor
 
 
+def get_image_predictor():
+    """负样本模式用的图像分割器：逐帧用「上一帧掩码 + 负点」精修目标掩码。"""
+    global _image_predictor
+    if _image_predictor is None:
+        if not os.path.exists(CKPT):
+            raise RuntimeError("找不到 SAM2 权重：" + CKPT)
+        send({"type": "status", "message": "正在加载 SAM2.1 图像分割模型…"})
+        from sam2.build_sam import build_sam2
+        from sam2.sam2_image_predictor import SAM2ImagePredictor
+
+        with contextlib.redirect_stdout(sys.stderr):
+            _image_predictor = SAM2ImagePredictor(build_sam2(CONFIG, CKPT, device="cuda"))
+        send({"type": "status", "message": "SAM2.1 图像分割模型加载完成"})
+    return _image_predictor
+
+
 def clamp(v, lo, hi):
     return max(lo, min(hi, v))
+
+
+def clipped_mask(mask, img_w, img_h, rect=None):
+    """把掩码裁剪到画面内；可选再裁剪到指定矩形，避免点提示结果跑出目标框。"""
+    arr = mask.detach().cpu().numpy() if hasattr(mask, "detach") else np.asarray(mask)
+    while arr.ndim > 2:
+        arr = arr[0]
+    arr = arr > 0
+    out = np.zeros((img_h, img_w), dtype=bool)
+    if rect is None:
+        xa, ya, xb, yb = 0, 0, img_w, img_h
+    else:
+        xa, ya, xb, yb = rect
+    xa = int(clamp(xa, 0, img_w))
+    xb = int(clamp(xb, 0, img_w))
+    ya = int(clamp(ya, 0, img_h))
+    yb = int(clamp(yb, 0, img_h))
+    if xb > xa and yb > ya:
+        out[ya:yb, xa:xb] = arr[ya:yb, xa:xb]
+    return out
+
+
+def to_mask_input(mask):
+    """把上一帧的二值掩码转成图像分割器可用的低分辨率 logits 提示。"""
+    import cv2
+
+    small = cv2.resize(mask.astype(np.float32), (256, 256), interpolation=cv2.INTER_NEAREST)
+    return ((small * 2 - 1) * 10)[None]
 
 
 def mask_to_box(mask, img_w, img_h):
@@ -101,6 +149,152 @@ def prepare_frames(frames_dir, start, count, tmp_dir):
     return total
 
 
+def sample_negative_points(neg_boxes, img_w, img_h, positive_box):
+    """从其他 ID 的框内采样负点；优先取目标框外的区域，避免误伤目标本身。"""
+    x1, y1, x2, y2 = positive_box
+    points = []
+    for nb in neg_boxes[:6]:
+        bx = clamp(float(nb.get("x", 0)), 0, img_w - 2)
+        by = clamp(float(nb.get("y", 0)), 0, img_h - 2)
+        bw = clamp(float(nb.get("w", 0)), 1, img_w - bx)
+        bh = clamp(float(nb.get("h", 0)), 1, img_h - by)
+        if bw < 2 or bh < 2:
+            continue
+        candidates = [
+            (bx + bw * 0.25, by + bh * 0.25),
+            (bx + bw * 0.75, by + bh * 0.25),
+            (bx + bw * 0.25, by + bh * 0.75),
+            (bx + bw * 0.75, by + bh * 0.75),
+            (bx + bw * 0.5, by + bh * 0.5),
+        ]
+        outside = [p for p in candidates if not (x1 <= p[0] <= x2 and y1 <= p[1] <= y2)]
+        points.extend(outside[:3] if outside else [candidates[-1]])
+    return points[:12]
+
+
+def sample_positive_points(seed_mask, box, neg_points, img_w, img_h, limit=16):
+    """负样本模式的首帧正点：优先取框上部中央（头 / 肩），
+    避免取到下方遮挡者的区域，把整块并回来。"""
+    x1, y1, x2, y2 = box
+    points = []
+    for ry in (0.10, 0.20, 0.30, 0.40, 0.50):
+        for rx in (0.15, 0.275, 0.40, 0.525, 0.65):
+            px = x1 + (x2 - x1) * rx
+            py = y1 + (y2 - y1) * ry
+            ix = int(clamp(px, 0, img_w - 1))
+            iy = int(clamp(py, 0, img_h - 1))
+            if seed_mask is not None and not bool(seed_mask[iy, ix]):
+                continue
+            if neg_points and min((px - nx) ** 2 + (py - ny) ** 2 for nx, ny in neg_points) < 40 * 40:
+                continue
+            points.append((px, py))
+    if not points:
+        cx, cy = (x1 + x2) * 0.5, (y1 + y2) * 0.5
+        points = [(cx, cy), (cx, y1 + (y2 - y1) * 0.2),
+                  (x1 + (x2 - x1) * 0.3, y1 + (y2 - y1) * 0.3)]
+    return points[:limit]
+
+
+def handle_neg_track(req_id, frames_dir, start, count, box, return_masks,
+                     seed_mask, exclude_masks, user_neg_points):
+    """负样本模式：逐帧精修掩码。
+
+    视频传播会把前面的遮挡者重新并回来（负点只在起点帧有效），
+    所以改为逐帧图像分割：
+      首帧 = 种子掩码上部的正点 + 用户负点，得到只含目标的紧掩码；
+      后续帧 = 上一帧掩码 + 固定负点重新分割，持续排除遮挡者。
+    """
+    from PIL import Image as PILImage
+
+    send({"type": "status", "message": "负样本模式：逐帧精修掩码，速度较慢但会持续排除遮挡者…"})
+    with PILImage.open(os.path.join(frames_dir, "frame_%06d.jpg" % start)) as im0:
+        img_w, img_h = im0.size
+
+    x1 = clamp(float(box["x"]), 0, img_w - 2)
+    y1 = clamp(float(box["y"]), 0, img_h - 2)
+    x2 = clamp(float(box["x"]) + float(box["w"]), x1 + 1, img_w)
+    y2 = clamp(float(box["y"]) + float(box["h"]), y1 + 1, img_h)
+
+    seed_arr = polygon_to_mask(seed_mask, img_w, img_h) if seed_mask else None
+    if seed_arr is not None and exclude_masks:
+        cleaned = seed_arr.copy()
+        for poly in exclude_masks:
+            ex = polygon_to_mask(poly, img_w, img_h)
+            if ex is not None:
+                cleaned &= ~dilate_mask(ex, 2)
+        if int(cleaned.sum()) >= max(16, int(seed_arr.sum() * 0.25)):
+            seed_arr = cleaned
+            send({"type": "status", "message": "已用其他 ID 的掩码剔除种子中的重叠区域…"})
+
+    neg_pts = [(clamp(float(p.get("x", 0)), 0, img_w - 1),
+                clamp(float(p.get("y", 0)), 0, img_h - 1)) for p in user_neg_points[:20]]
+    pos_pts = sample_positive_points(seed_arr, (x1, y1, x2, y2), neg_pts, img_w, img_h)
+
+    predictor = get_image_predictor()
+    boxes = {}
+    prev_mask = None
+    prev_area = 0
+    for i in range(count):
+        frame_no = start + i
+        path = os.path.join(frames_dir, "frame_%06d.jpg" % frame_no)
+        if not os.path.exists(path):
+            raise RuntimeError("缺少帧文件：" + os.path.basename(path))
+        with PILImage.open(path) as im:
+            image = np.array(im.convert("RGB"))
+        predictor.set_image(image)
+
+        if prev_mask is None:
+            coords = np.asarray(pos_pts + neg_pts, dtype=np.float32)
+            labels = np.array([1] * len(pos_pts) + [0] * len(neg_pts), dtype=np.int32)
+            masks, scores, _ = predictor.predict(
+                point_coords=coords, point_labels=labels, multimask_output=True)
+        else:
+            masks, scores, _ = predictor.predict(
+                point_coords=np.asarray(neg_pts, dtype=np.float32),
+                point_labels=np.zeros(len(neg_pts), dtype=np.int32),
+                mask_input=to_mask_input(prev_mask), multimask_output=True)
+
+        best = None
+        for m, s in zip(masks, scores):
+            arr = np.asarray(m) > 0
+            area = int(arr.sum())
+            if area < 16:
+                continue
+            if prev_mask is None:
+                # 首帧优先不含负点的候选，再取分数最高
+                neg_hit = sum(
+                    1 for nx, ny in neg_pts
+                    if 0 <= int(ny) < img_h and 0 <= int(nx) < img_w and bool(arr[int(ny), int(nx)])
+                )
+                key = (neg_hit, -float(s))
+            else:
+                # 后续帧限制面积突变，避免跳到别的物体
+                if area < prev_area * 0.25 or area > prev_area * 2.5:
+                    continue
+                key = (-float(s),)
+            if best is None or key < best[0]:
+                best = (key, arr, area)
+        if best is None:
+            raise RuntimeError("第 %d 帧未分割到目标，请调整负样本点或缩短跟踪范围" % frame_no)
+
+        prev_mask = best[1]
+        prev_area = best[2]
+        frame_mask = clipped_mask(prev_mask, img_w, img_h)
+        bb = mask_to_box(frame_mask, img_w, img_h)
+        if bb is None:
+            raise RuntimeError("第 %d 帧掩码为空，请调整负样本点" % frame_no)
+        if return_masks:
+            poly = mask_to_polygon(frame_mask, img_w, img_h)
+            if poly:
+                bb["mask"] = poly
+        boxes[frame_no] = bb
+        send({"type": "progress", "reqId": req_id, "done": i + 1, "total": count})
+
+    result = [{"frame": f, **b} for f, b in sorted(boxes.items())]
+    send({"type": "result", "reqId": req_id, "startFrame": start,
+          "total": count, "boxes": result})
+
+
 def handle_track(req):
     import torch
 
@@ -110,10 +304,21 @@ def handle_track(req):
     count = int(req["count"])
     total_frames = int(req.get("totalFrames") or 0)
     box = req["box"]
+    return_masks = bool(req.get("returnMasks"))
+    seed_mask = req.get("seedMask")
+    neg_boxes = req.get("negBoxes") or []
+    exclude_masks = req.get("excludeMasks") or []
+    user_neg_points = req.get("negPoints") or []
 
     if total_frames > 0:
         count = min(count, total_frames - start + 1)
     count = int(clamp(count, 1, MAX_FRAMES))
+
+    # 负样本点走逐帧精修，才能持续排除移动中的遮挡者
+    if user_neg_points:
+        handle_neg_track(req_id, frames_dir, start, count, box, return_masks,
+                         seed_mask, exclude_masks, user_neg_points)
+        return
 
     tmp_root = TMP_ROOT or os.path.join(frames_dir, "..", "..", "tmp")
     tmp_dir = os.path.abspath(os.path.join(tmp_root, "sam2_%d_%s" % (os.getpid(), req_id)))
@@ -133,15 +338,48 @@ def handle_track(req):
         x2 = clamp(float(box["x"]) + float(box["w"]), x1 + 1, img_w)
         y2 = clamp(float(box["y"]) + float(box["h"]), y1 + 1, img_h)
 
-        send({"type": "status", "message": "正在根据提示框推理首帧…"})
-        frame_idx, obj_ids, masks = predictor.add_new_points_or_box(
-            state, frame_idx=0, obj_id=1,
-            box=np.array([x1, y1, x2, y2], dtype=np.float32),
-        )
+        seed_arr = polygon_to_mask(seed_mask, img_w, img_h) if seed_mask else None
+        if seed_arr is not None and exclude_masks:
+            cleaned = seed_arr.copy()
+            for poly in exclude_masks:
+                ex = polygon_to_mask(poly, img_w, img_h)
+                if ex is not None:
+                    cleaned &= ~dilate_mask(ex, 2)
+            if int(cleaned.sum()) >= max(16, int(seed_arr.sum() * 0.25)):
+                seed_arr = cleaned
+                send({"type": "status", "message": "已用其他 ID 的掩码剔除种子中的重叠区域…"})
+            else:
+                send({"type": "status", "message": "重叠过多，保留原种子掩码…"})
+        if seed_arr is not None:
+            send({"type": "status", "message": "正在用上一帧已有掩码作为跟踪种子…"})
+            frame_idx, obj_ids, masks = predictor.add_new_mask(
+                state, frame_idx=0, obj_id=1, mask=seed_arr,
+            )
+        else:
+            neg_points = sample_negative_points(neg_boxes, img_w, img_h, (x1, y1, x2, y2))
+            if neg_points:
+                send({"type": "status", "message": "正在用提示框 + %d 个负样本点推理首帧…" % len(neg_points)})
+                frame_idx, obj_ids, masks = predictor.add_new_points_or_box(
+                    state, frame_idx=0, obj_id=1,
+                    points=np.asarray(neg_points, dtype=np.float32),
+                    labels=np.zeros(len(neg_points), dtype=np.int32),
+                    box=np.array([x1, y1, x2, y2], dtype=np.float32),
+                )
+            else:
+                send({"type": "status", "message": "正在根据提示框推理首帧…"})
+                frame_idx, obj_ids, masks = predictor.add_new_points_or_box(
+                    state, frame_idx=0, obj_id=1,
+                    box=np.array([x1, y1, x2, y2], dtype=np.float32),
+                )
         boxes = {}
-        bb = mask_to_box(masks[0], img_w, img_h)
+        prompt_mask = clipped_mask(masks[0], img_w, img_h)
+        bb = mask_to_box(prompt_mask, img_w, img_h)
         if bb is None:
             raise RuntimeError("提示框未命中目标，请调整框的位置或大小")
+        if return_masks:
+            poly = mask_to_polygon(prompt_mask, img_w, img_h)
+            if poly:
+                bb["mask"] = poly
         boxes[start] = bb
 
         done = 1
@@ -154,8 +392,13 @@ def handle_track(req):
             fi = int(fi)
             if fi == 0:
                 continue
-            bb = mask_to_box(masks[0], img_w, img_h)
+            frame_mask = clipped_mask(masks[0], img_w, img_h)
+            bb = mask_to_box(frame_mask, img_w, img_h)
             if bb is not None:
+                if return_masks:
+                    poly = mask_to_polygon(frame_mask, img_w, img_h)
+                    if poly:
+                        bb["mask"] = poly
                 boxes[start + fi] = bb
             done += 1
             send({"type": "progress", "reqId": req_id, "done": done, "total": count})

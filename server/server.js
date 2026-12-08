@@ -186,6 +186,8 @@ app.get('/api/projects', (req, res) => {
       const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
       let annotatedFrames = 0;
       let totalBoxes = 0;
+      let totalMasks = 0;
+      const idSet = new Set();
       let categoryName = 'object';
       let updatedAt = fs.statSync(metaPath).mtimeMs;
 
@@ -196,7 +198,15 @@ app.get('/api/projects', (req, res) => {
           const ann = data.annotations || {};
           for (const k in ann) {
             const arr = ann[k] || [];
-            if (arr.length) { annotatedFrames++; totalBoxes += arr.length; }
+            if (arr.length) {
+              annotatedFrames++;
+              totalBoxes += arr.length;
+              for (const b of arr) {
+                if (!b) continue;
+                if (Array.isArray(b.mask) && b.mask.length >= 3) totalMasks++;
+                if (b.id != null) idSet.add(String(b.id));
+              }
+            }
           }
           if (data.categoryName) categoryName = data.categoryName;
           updatedAt = Math.max(updatedAt, fs.statSync(projPath).mtimeMs);
@@ -213,6 +223,8 @@ app.get('/api/projects', (req, res) => {
         thumb: (meta.thumbs && meta.thumbs[0]) || (meta.files && meta.files[0]) || null,
         annotatedFrames,
         totalBoxes,
+        totalMasks,
+        uniqueIds: idSet.size,
         categoryName,
         updatedAt
       });
@@ -410,6 +422,7 @@ function startWorker(backend) {
   if (workers.has(backend)) return workers.get(backend);
 
   // 8G 显存：同一时间只保留一个模型进程，切换模型时释放另一个
+  if (maskWorker) stopMaskWorker('已释放显存给跟踪模型');
   for (const key of Array.from(workers.keys())) {
     if (key !== backend) stopWorker(key);
   }
@@ -478,14 +491,51 @@ app.post('/api/track', (req, res) => {
     if (autoJobRunning()) {
       return res.status(409).json({ error: 'AI 自动打标正在运行，请等待完成或取消后再使用智能跟踪' });
     }
+    if (maskJobRunning()) {
+      return res.status(409).json({ error: '框转掩码正在运行，请等待完成后再使用智能跟踪' });
+    }
     const { projectId, startFrame, count, box, id, model, precision, fillMissing } = req.body || {};
     if (!projectId) return res.status(400).json({ error: '缺少 projectId' });
     if (!box || !(box.w > 0) || !(box.h > 0)) return res.status(400).json({ error: '提示框无效' });
 
+    // 已有掩码作为跟踪种子；其他 ID 的框作为负样本，降低重叠时串人的概率
+    const seedMask = Array.isArray(req.body.seedMask)
+      ? req.body.seedMask.map((p) => {
+          if (Array.isArray(p)) return [Number(p[0]), Number(p[1])];
+          return [Number(p && p.x), Number(p && p.y)];
+        }).filter((p) => Number.isFinite(p[0]) && Number.isFinite(p[1])).slice(0, 300)
+      : [];
+    const negBoxes = Array.isArray(req.body.negBoxes)
+      ? req.body.negBoxes.map((b) => ({
+          x: Number(b && b.x), y: Number(b && b.y),
+          w: Number(b && b.w), h: Number(b && b.h)
+        })).filter((b) => Number.isFinite(b.x) && Number.isFinite(b.y) &&
+          Number.isFinite(b.w) && Number.isFinite(b.h) && b.w > 0 && b.h > 0).slice(0, 8)
+      : [];
+    const excludeMasks = Array.isArray(req.body.excludeMasks)
+      ? req.body.excludeMasks.map((poly) => (Array.isArray(poly) ? poly.map((p) => {
+          if (Array.isArray(p)) return [Number(p[0]), Number(p[1])];
+          return [Number(p && p.x), Number(p && p.y)];
+        }).filter((p) => Number.isFinite(p[0]) && Number.isFinite(p[1])).slice(0, 300) : []))
+        .filter((poly) => poly.length >= 3).slice(0, 4)
+      : [];
+    const negPoints = Array.isArray(req.body.negPoints)
+      ? req.body.negPoints.map((p) => ({ x: Number(p && p.x), y: Number(p && p.y) }))
+        .filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y)).slice(0, 20)
+      : [];
+
+    // 标注输出类型：框 / 掩码可单独或同时开启（前端「框」「掩码」总开关）
+    const outputBox = req.body.outputBox !== false;
+    const outputMask = req.body.outputMask === true;
+    if (!outputBox && !outputMask) {
+      return res.status(400).json({ error: '请至少勾选「框」或「掩码」中的一种标注类型' });
+    }
+
     const backend = model === 'sam2' ? 'sam2' : 'sam3';
     // SAM3 精度档位：精细=逐帧，快速=隔1帧，极速=隔2帧（后端插值补齐）
     const strideMap = { high: 1, fast: 2, turbo: 3 };
-    const stride = backend === 'sam2' ? 1 : (strideMap[precision] || 1);
+    // 输出掩码必须逐帧推理：插值帧没有像素结果
+    const stride = (backend === 'sam2' || outputMask) ? 1 : (strideMap[precision] || 1);
 
     const framesDir = path.join(FRAMES_DIR, projectId);
     const metaPath = path.join(framesDir, 'meta.json');
@@ -499,9 +549,12 @@ app.post('/api/track', (req, res) => {
     jobs.set(jobId, {
       status: 'running', progress: 0, total,
       backend,
+      outputBox, outputMask,
       message: backend === 'sam2'
         ? '正在启动 SAM 2.1（首次加载约 3 秒）…'
-        : '正在启动 SAM 3（首次加载模型约 20 秒）…',
+        : (outputMask
+          ? '正在启动 SAM 3 逐帧推理（输出掩码需逐帧，首次加载约 20 秒）…'
+          : '正在启动 SAM 3（首次加载模型约 20 秒）…'),
       result: null, error: null, startFrame: start
     });
 
@@ -516,8 +569,13 @@ app.post('/api/track', (req, res) => {
       totalFrames: meta.count || 0,
       box: { x: Number(box.x), y: Number(box.y), w: Number(box.w), h: Number(box.h) },
       id: Number(id) || 1,
+      seedMask: seedMask.length >= 3 ? seedMask : undefined,
+      negBoxes: negBoxes.length ? negBoxes : undefined,
+      excludeMasks: excludeMasks.length ? excludeMasks : undefined,
+      negPoints: negPoints.length ? negPoints : undefined,
       stride,
-      fillMissing: fillMissing !== false
+      fillMissing: fillMissing !== false,
+      returnMasks: outputMask
     }) + '\n');
 
     res.json({ jobId });
@@ -531,6 +589,286 @@ app.get('/api/track/:jobId', (req, res) => {
   const job = jobs.get(req.params.jobId);
   if (!job) return res.status(404).json({ error: '任务不存在' });
   res.json(job);
+});
+
+// ===================== 框 → 分割掩码（SAM 2.1 图像分割，常驻 worker） =====================
+const MASK_WORKER = path.join(__dirname, 'mask_worker.py');
+const MASK_EXCLUDE = path.join(__dirname, 'mask_exclude.py');
+const maskJobs = new Map();     // jobId -> job
+const maskPending = new Map();  // reqId -> jobId
+let maskWorker = null;
+let maskReqSeq = 0;
+
+function maskJobRunning() {
+  for (const job of maskJobs.values()) if (job.status === 'running') return true;
+  return false;
+}
+
+// 掩码结果可能较大：只保留最近完成的 8 个任务，避免内存持续增长
+function pruneMaskJobs() {
+  const done = Array.from(maskJobs.values())
+    .filter((j) => j.status !== 'running')
+    .sort((a, b) => b.createdAt - a.createdAt);
+  for (const job of done.slice(8)) maskJobs.delete(job.jobId);
+}
+
+function publicMaskJob(job) {
+  if (!job) return null;
+  return {
+    jobId: job.jobId,
+    status: job.status,
+    progress: job.progress,
+    total: job.total,
+    message: job.message,
+    maskCount: job.maskCount || 0,
+    result: job.result || null,
+    error: job.error || null,
+    elapsed: Date.now() - job.createdAt
+  };
+}
+
+function failMaskJobs(message) {
+  for (const job of maskJobs.values()) {
+    if (job.status !== 'running') continue;
+    job.status = 'error';
+    job.error = message;
+    job.message = message;
+    if (job.timer) { clearTimeout(job.timer); job.timer = null; }
+  }
+  maskPending.clear();
+}
+
+function stopMaskWorker(message) {
+  const entry = maskWorker;
+  maskWorker = null;
+  if (!entry) return;
+  try { entry.rl.close(); } catch (_) {}
+  try { entry.proc.kill(); } catch (_) {}
+  failMaskJobs(message || '掩码生成进程已停止');
+}
+
+function startMaskWorker() {
+  if (maskWorker) return maskWorker;
+
+  // 8G 显存：先释放跟踪模型，再加载 SAM 2.1 图像分割模型（约 1GB）
+  for (const key of Array.from(workers.keys())) stopWorker(key);
+
+  const proc = spawn(PYTHON, ['-u', MASK_WORKER], {
+    cwd: ROOT,
+    env: samChildEnv(),
+    windowsHide: true
+  });
+  const rl = readline.createInterface({ input: proc.stdout });
+  const entry = { proc, rl };
+  maskWorker = entry;
+
+  rl.on('line', (line) => {
+    let msg;
+    try { msg = JSON.parse(line); } catch (_) { return; }
+    const job = msg.reqId != null ? maskJobs.get(maskPending.get(msg.reqId)) : null;
+    if (msg.type === 'status') {
+      for (const j of maskJobs.values()) {
+        if (j.status === 'running') j.message = msg.message || j.message;
+      }
+    } else if (msg.type === 'progress' && job) {
+      job.progress = Number(msg.done) || 0;
+      job.total = Number(msg.total) || job.total;
+      if (msg.found != null) job.maskCount = Number(msg.found) || 0;
+    } else if (msg.type === 'result' && job) {
+      try {
+        const outPath = msg.outPath || job.outPath;
+        const data = JSON.parse(fs.readFileSync(outPath, 'utf8'));
+        job.result = Array.isArray(data.items) ? data.items : [];
+        job.maskCount = Number(data.maskCount) || 0;
+        job.status = 'done';
+        job.progress = job.total;
+        job.message = '掩码生成完成';
+        if (job.timer) { clearTimeout(job.timer); job.timer = null; }
+      } catch (e) {
+        job.status = 'error';
+        job.error = '读取掩码结果失败：' + e.message;
+        job.message = job.error;
+        if (job.timer) { clearTimeout(job.timer); job.timer = null; }
+      }
+      try { fs.rmSync(msg.outPath || job.outPath, { force: true }); } catch (_) {}
+      maskPending.delete(msg.reqId);
+    } else if (msg.type === 'error' && job) {
+      job.status = 'error';
+      job.error = msg.message || '掩码生成失败';
+      job.message = job.error;
+      if (job.timer) { clearTimeout(job.timer); job.timer = null; }
+      maskPending.delete(msg.reqId);
+    }
+  });
+
+  proc.stderr.on('data', (buf) => {
+    if (process.env.SAM3_DEBUG === '1') process.stderr.write(buf);
+  });
+  proc.on('error', (err) => {
+    if (maskWorker && maskWorker.proc === proc) maskWorker = null;
+    failMaskJobs('SAM 2.1 分割进程启动失败：' + err.message);
+  });
+  proc.on('exit', (code) => {
+    if (maskWorker && maskWorker.proc === proc) maskWorker = null;
+    try { rl.close(); } catch (_) {}
+    failMaskJobs('SAM 2.1 分割进程已退出（code=' + code + '）');
+  });
+
+  return entry;
+}
+
+// 提交框转掩码任务：前端只传帧号 + 框，掩码由 worker 计算后回传
+app.post('/api/box2mask', (req, res) => {
+  try {
+    const body = req.body || {};
+    const projectId = String(body.projectId || '');
+    if (!/^[\w.-]+$/.test(projectId)) return res.status(400).json({ error: 'projectId 无效' });
+    if (autoJobRunning()) return res.status(409).json({ error: 'AI 自动打标正在运行，请完成后再生成掩码' });
+    if (qualityJobRunning()) return res.status(409).json({ error: 'AI 深度质检正在运行，请完成后再生成掩码' });
+    if (Array.from(jobs.values()).some((j) => j.status === 'running')) {
+      return res.status(409).json({ error: '智能跟踪正在运行，请完成后再生成掩码' });
+    }
+    if (maskJobRunning()) return res.status(409).json({ error: '已有掩码生成任务在运行，请等待完成' });
+
+    const framesDir = path.join(FRAMES_DIR, projectId);
+    const metaPath = path.join(framesDir, 'meta.json');
+    if (!fs.existsSync(metaPath)) return res.status(400).json({ error: '该视频尚未分帧' });
+    const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+    const totalFrames = Number(meta.count) || 0;
+    if (totalFrames < 1) return res.status(400).json({ error: '该项目没有可用帧' });
+
+    const rawItems = Array.isArray(body.items) ? body.items : [];
+    const items = [];
+    let boxTotal = 0;
+    for (const raw of rawItems) {
+      const frame = Math.round(Number(raw && raw.frame));
+      if (!(frame >= 1 && frame <= totalFrames)) continue;
+      const boxes = [];
+      for (const b of (raw && raw.boxes) || []) {
+        let x = Number(b && b.x), y = Number(b && b.y), w = Number(b && b.w), h = Number(b && b.h);
+        if (![x, y, w, h].every(Number.isFinite)) continue;
+        const W = Number(meta.width) || 0, H = Number(meta.height) || 0;
+        if (W > 0) { x = Math.max(0, Math.min(x, W - 2)); w = Math.min(w, W - x); }
+        if (H > 0) { y = Math.max(0, Math.min(y, H - 2)); h = Math.min(h, H - y); }
+        if (w < 2 || h < 2) continue;
+        boxes.push({ id: Math.round(Number(b.id) || 0), x: Math.round(x), y: Math.round(y),
+          w: Math.round(w), h: Math.round(h) });
+      }
+      if (!boxes.length) continue;
+      boxTotal += boxes.length;
+      items.push({ frame, boxes });
+    }
+    if (!items.length) return res.status(400).json({ error: '没有可生成掩码的框' });
+    if (items.length > 400) return res.status(400).json({ error: '单次最多处理 400 帧，请分批生成' });
+    if (boxTotal > 2000) return res.status(400).json({ error: '单次最多处理 2000 个框，请分批生成' });
+
+    const jobId = 'mask-' + genId();
+    fs.mkdirSync(TMP_DIR, { recursive: true });
+    const outPath = path.join(TMP_DIR, jobId + '.json');
+    const reqId = ++maskReqSeq;
+    const job = {
+      jobId, status: 'running', progress: 0, total: items.length, maskCount: 0,
+      message: '正在启动 SAM 2.1 分割模型（首次约 3~5 秒）…',
+      result: null, error: null, projectId, items, outPath,
+      createdAt: Date.now(), timer: null
+    };
+    maskJobs.set(jobId, job);
+    maskPending.set(reqId, jobId);
+    pruneMaskJobs();
+
+    const entry = startMaskWorker();
+    entry.proc.stdin.write(JSON.stringify({
+      type: 'box2mask', reqId, framesDir, items, outPath
+    }) + '\n');
+
+    // 兜底：worker 卡死时不让任务永远 running
+    job.timer = setTimeout(() => {
+      if (job.status !== 'running') return;
+      stopMaskWorker('掩码生成超时（超过 30 分钟）');
+    }, 30 * 60 * 1000);
+
+    res.json({ jobId });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+app.get('/api/box2mask/:jobId', (req, res) => {
+  const job = maskJobs.get(req.params.jobId);
+  if (!job) return res.status(404).json({ error: '任务不存在' });
+  res.json(publicMaskJob(job));
+});
+
+app.post('/api/box2mask/:jobId/cancel', (req, res) => {
+  const job = maskJobs.get(req.params.jobId);
+  if (!job) return res.status(404).json({ error: '任务不存在' });
+  if (job.status === 'running') {
+    job.status = 'cancelled';
+    job.message = '已取消';
+    if (job.timer) { clearTimeout(job.timer); job.timer = null; }
+    stopMaskWorker('掩码生成已取消');
+  }
+  res.json({ ok: true, status: job.status });
+});
+
+// 用同帧其他 ID 的掩码剔除当前掩码的重叠区域（例如前面那个人）
+app.post('/api/mask/exclude', (req, res) => {
+  const { width, height, items } = req.body || {};
+  const w = Number(width);
+  const h = Number(height);
+  if (!(w > 0 && h > 0)) return res.status(400).json({ error: '缺少画面尺寸' });
+  if (!Array.isArray(items) || !items.length) return res.status(400).json({ error: '缺少掩码数据' });
+  if (items.length > 300) return res.status(400).json({ error: '一次最多处理 300 个框' });
+
+  const payload = {
+    width: w,
+    height: h,
+    items: items.slice(0, 300).map((it) => ({
+      target: Array.isArray(it && it.target) ? it.target.slice(0, 300) : [],
+      excludes: Array.isArray(it && it.excludes)
+        ? it.excludes.slice(0, 8).map((p) => (Array.isArray(p) ? p.slice(0, 300) : []))
+        : []
+    }))
+  };
+
+  const proc = spawn(PYTHON, ['-u', MASK_EXCLUDE], { env: samChildEnv(), windowsHide: true });
+  let out = '';
+  let err = '';
+  let done = false;
+  const finish = (fn) => {
+    if (done) return;
+    done = true;
+    clearTimeout(timer);
+    fn();
+  };
+  const timer = setTimeout(() => {
+    try { proc.kill(); } catch (_) {}
+    finish(() => res.status(504).json({ error: '掩码处理超时' }));
+  }, 60000);
+  proc.stdout.on('data', (d) => { out += d.toString(); });
+  proc.stderr.on('data', (d) => { err += d.toString(); });
+  proc.on('error', (e) => {
+    finish(() => res.status(500).json({ error: '无法启动 Python：' + e.message }));
+  });
+  proc.on('close', (code) => {
+    finish(() => {
+      if (code !== 0 && !out.trim()) {
+        res.status(500).json({ error: err.trim() || ('掩码处理失败，退出码 ' + code) });
+        return;
+      }
+      try {
+        res.json(JSON.parse(out));
+      } catch (e) {
+        res.status(500).json({ error: '掩码处理返回无效：' + (err.trim() || e.message) });
+      }
+    });
+  });
+  try {
+    proc.stdin.write(JSON.stringify(payload));
+    proc.stdin.end();
+  } catch (e) {
+    finish(() => res.status(500).json({ error: '无法写入掩码数据：' + e.message }));
+  }
 });
 
 // ===================== AI 自动打标（SAM 3 文本提示：自动检测 + 跨帧跟踪） =====================
@@ -766,7 +1104,8 @@ function mergeAutoAnnotations(job, data) {
       seenRawIds.add(rawId);
       let id = job.mode === 'append' ? rawId + baseId : rawId;
       if (!(id >= 1)) id = 1;
-      boxes.push({ id, x: Math.round(x), y: Math.round(y), w: Math.round(w), h: Math.round(h) });
+      boxes.push({ id, x: Math.round(x), y: Math.round(y), w: Math.round(w), h: Math.round(h),
+        cls: job.prompt || 'object' });
     }
 
     if (job.mode === 'replace') {
@@ -822,6 +1161,7 @@ app.post('/api/auto', (req, res) => {
     const projectId = String(body.projectId || '');
     if (!/^[\w.-]+$/.test(projectId)) return res.status(400).json({ error: 'projectId 无效' });
     if (autoJobRunning()) return res.status(409).json({ error: '已有 AI 自动打标任务在运行，请等待完成或取消' });
+    if (maskJobRunning()) return res.status(409).json({ error: '框转掩码正在运行，请等待完成后再自动打标' });
     if (Array.from(jobs.values()).some((j) => j.status === 'running')) {
       return res.status(409).json({ error: '智能跟踪任务正在运行，请等待完成后再自动打标' });
     }
@@ -870,7 +1210,8 @@ app.post('/api/auto', (req, res) => {
     const useImageBackend = fs.existsSync(AUTO_IMAGE_WORKER) && backendEnv !== 'video';
     const workerScript = useImageBackend ? AUTO_IMAGE_WORKER : AUTO_WORKER;
 
-    // 自动打标和智能跟踪共用 GPU：先停掉已有的跟踪 worker，避免显存不足
+    // 自动打标和智能跟踪共用 GPU：先停掉已有的跟踪 / 掩码 worker，避免显存不足
+    if (maskWorker) stopMaskWorker('已释放显存给自动打标');
     for (const key of Array.from(workers.keys())) stopWorker(key);
 
     pruneAutoJobs();
@@ -1196,6 +1537,7 @@ app.post('/api/quality/scan', (req, res) => {
     if (!/^[\w.-]+$/.test(projectId)) return res.status(400).json({ error: 'projectId 无效' });
     if (autoJobRunning()) return res.status(409).json({ error: 'AI 自动打标正在运行，请完成后再做深度质检' });
     if (qualityJobRunning()) return res.status(409).json({ error: '已有深度质检任务在运行，请等待完成' });
+    if (maskJobRunning()) return res.status(409).json({ error: '框转掩码正在运行，请等待完成后再做深度质检' });
     if (Array.from(jobs.values()).some((j) => j.status === 'running')) {
       return res.status(409).json({ error: '智能跟踪正在运行，请完成后再做深度质检' });
     }
@@ -1235,6 +1577,7 @@ app.post('/api/quality/scan', (req, res) => {
     const minAreaPct = clampNum(body.minArea, 0.001, 10, 0.03);
     const minArea = minAreaPct / 100;
 
+    if (maskWorker) stopMaskWorker('已释放显存给深度质检');
     for (const key of Array.from(workers.keys())) stopWorker(key);
 
     pruneQualityJobs();
@@ -1346,6 +1689,7 @@ app.listen(PORT, () => {
 
 function killAllWorkers() {
   for (const key of Array.from(workers.keys())) stopWorker(key);
+  if (maskWorker) stopMaskWorker('服务已停止');
   for (const job of autoJobs.values()) {
     if (job.status === 'running') {
       try { if (job.proc) job.proc.kill(); } catch (_) {}

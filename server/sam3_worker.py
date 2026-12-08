@@ -3,7 +3,8 @@
 
 通过 stdin/stdout 收发 NDJSON 消息（每行一个 JSON）：
   输入: {"type":"track","reqId":1,"framesDir":"...","startFrame":1,"count":30,
-         "totalFrames":1010,"box":{"x":0,"y":0,"w":100,"h":100},"id":1}
+         "totalFrames":1010,"box":{"x":0,"y":0,"w":100,"h":100},"id":1,
+         "seedMask":[[x,y],...]}
          {"type":"ping"}
   输出: {"type":"ready"} / {"type":"status","message":"..."}
          {"type":"progress","reqId":1,"done":5,"total":30}
@@ -16,6 +17,8 @@ import gc
 import json
 import os
 import sys
+
+import numpy as np
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _BASE = os.path.dirname(_HERE)
@@ -37,6 +40,8 @@ if REPO not in sys.path:
     sys.path.insert(0, REPO)
 
 from PIL import Image  # noqa: E402
+
+from mask_utils import mask_to_polygon, polygon_to_mask, dilate_mask  # noqa: E402
 
 _predictor = None
 
@@ -138,12 +143,15 @@ def handle_track(req):
     count = int(req["count"])
     total_frames = int(req.get("totalFrames") or 0)
     box = req["box"]
+    seed_mask = req.get("seedMask")
+    exclude_masks = req.get("excludeMasks") or []
 
     if total_frames > 0:
         count = min(count, total_frames - start + 1)
     count = int(clamp(count, 1, MAX_FRAMES))
     stride = int(req.get("stride") or 1)
     stride = int(clamp(stride, 1, 4))
+    return_masks = bool(req.get("returnMasks"))
 
     # 精度档位：stride>1 时只跟踪关键帧，其余帧线性插值
     key_indices = list(range(0, count, stride))
@@ -167,6 +175,30 @@ def handle_track(req):
     if nw <= 1e-4 or nh <= 1e-4:
         raise RuntimeError("提示框太小或超出画面，请重新画框")
 
+    # 已有掩码时用更紧的外接框，避免把重叠的另一个人带进正样本框
+    if seed_mask:
+        seed_arr = polygon_to_mask(seed_mask, img_w, img_h)
+        if seed_arr is not None and exclude_masks:
+            cleaned = seed_arr.copy()
+            for poly in exclude_masks:
+                ex = polygon_to_mask(poly, img_w, img_h)
+                if ex is not None:
+                    cleaned &= ~dilate_mask(ex, 2)
+            if int(cleaned.sum()) >= max(16, int(seed_arr.sum() * 0.25)):
+                seed_arr = cleaned
+        if seed_arr is not None:
+            ys, xs = np.where(seed_arr)
+            if len(xs):
+                sx1, sx2 = float(xs.min()), float(xs.max() + 1)
+                sy1, sy2 = float(ys.min()), float(ys.max() + 1)
+                sw, sh = sx2 - sx1, sy2 - sy1
+                if sw >= 2 and sh >= 2 and sw * sh < nw * nh * img_w * img_h:
+                    nx, ny = sx1 / img_w, sy1 / img_h
+                    nw, nh = sw / img_w, sh / img_h
+
+    boxes = [[nx, ny, nw, nh]]
+    labels = [1]
+
     send({"type": "status", "message": "正在初始化视频会话…"})
     session_id = None
     try:
@@ -181,8 +213,8 @@ def handle_track(req):
             "type": "add_prompt",
             "session_id": session_id,
             "frame_index": 0,
-            "bounding_boxes": [[nx, ny, nw, nh]],
-            "bounding_box_labels": [1],
+            "bounding_boxes": boxes,
+            "bounding_box_labels": labels,
         })
         outputs = resp["outputs"]
         obj_ids = list(outputs["out_obj_ids"])
@@ -196,13 +228,18 @@ def handle_track(req):
         if prompt_obj_id in obj_ids:
             i = obj_ids.index(prompt_obj_id)
             bb = outputs["out_boxes_xywh"][i]
-            key_boxes.append({
+            item = {
                 "frame": start,
                 "x": int(round(float(bb[0]) * img_w)),
                 "y": int(round(float(bb[1]) * img_h)),
                 "w": int(round(float(bb[2]) * img_w)),
                 "h": int(round(float(bb[3]) * img_h)),
-            })
+            }
+            if return_masks and outputs.get("out_binary_masks") is not None:
+                poly = mask_to_polygon(outputs["out_binary_masks"][i], img_w, img_h)
+                if poly:
+                    item["mask"] = poly
+            key_boxes.append(item)
 
         done = 1
         send({"type": "progress", "reqId": req_id, "done": done, "total": count})
@@ -223,13 +260,18 @@ def handle_track(req):
                 j = ids.index(prompt_obj_id)
                 bb = out["out_boxes_xywh"][j]
                 pos = key_indices[min(frame_index, len(key_indices) - 1)]
-                key_boxes.append({
+                item = {
                     "frame": start + pos,
                     "x": int(round(float(bb[0]) * img_w)),
                     "y": int(round(float(bb[1]) * img_h)),
                     "w": int(round(float(bb[2]) * img_w)),
                     "h": int(round(float(bb[3]) * img_h)),
-                })
+                }
+                if return_masks and out.get("out_binary_masks") is not None:
+                    poly = mask_to_polygon(out["out_binary_masks"][j], img_w, img_h)
+                    if poly:
+                        item["mask"] = poly
+                key_boxes.append(item)
             key_seen += 1
             done = min(count, key_indices[min(key_seen - 1, len(key_indices) - 1)] + 1)
             send({"type": "progress", "reqId": req_id, "done": done, "total": count})

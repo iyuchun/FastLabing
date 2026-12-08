@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>FastLabing · 视频标注台</title>
-<link rel="stylesheet" href="style.css?v=20261125-2">
+<link rel="stylesheet" href="style.css?v=20261205-2">
 </head>
 <body>
 <script src="assets/sprite.js?v=20261124-2"></script>
@@ -59,6 +59,10 @@
         <button class="seg-btn" type="button" data-mode="prev" title="新框 ID 沿用上一帧最后一个框的 ID">沿用上一帧</button>
       </div>
       <span class="vrule"></span>
+      <span class="workbar-label">标注类型</span>
+      <label class="checkline" title="画矩形框 / 输出跟踪框"><input type="checkbox" id="annoBox" checked>矩形框</label>
+      <label class="checkline" title="画分割掩码（多边形至少 10 个点）/ 跟踪输出掩码；与矩形框可同时勾选"><input type="checkbox" id="annoMask" checked>分割掩码</label>
+      <span class="vrule"></span>
       <button id="btnUndo" class="linkbtn" type="button">
         <svg class="ic" aria-hidden="true"><use href="#i-undo-2"></use></svg>撤销 <kbd>Ctrl Z</kbd>
       </button>
@@ -90,8 +94,9 @@
       </label>
       <span class="vrule"></span>
       <label class="checkline">类别名
-        <input id="categoryName" class="mini-input" value="object" spellcheck="false">
+        <input id="categoryName" class="mini-input" value="object" list="classList" spellcheck="false" title="当前类别：新画的框 / 掩码使用该类别，可直接输入 person、car 等">
       </label>
+      <datalist id="classList"></datalist>
     </div>
     <div class="workbar-right">
       <span class="restored" id="status">等待导入视频</span>
@@ -220,6 +225,13 @@
               <input type="number" id="selectedId" min="1">
             </label>
             <button id="btnApplyId" class="btn ghost small" type="button">改 ID</button>
+            <label class="inline-field">类别
+              <input id="selectedCls" class="mini-input" list="classList" spellcheck="false">
+            </label>
+            <button id="btnApplyCls" class="btn ghost small" type="button">改类别</button>
+            <button id="btnSelectedMask" class="btn ghost small" type="button" title="用 SAM 2.1 根据当前框生成分割掩码">生成掩码</button>
+            <button id="btnExcludeMask" class="btn ghost small" type="button" title="用同帧其他 ID 的掩码剔除当前掩码的重叠区域，例如前面那个人">剔除重叠</button>
+            <button id="btnSelectedMaskDel" class="btn ghost small" type="button" title="只删除掩码，保留框和 ID">删掩码</button>
             <button id="btnDeleteSelected" class="btn ghost small danger" type="button">删除</button>
           </div>
         </section>
@@ -249,12 +261,12 @@
             <span class="eyebrow">智能跟踪</span>
             <span class="badge" id="trackModelBadge">SAM 3</span>
           </div>
-          <p class="hint" id="trackHint">勾选一个或多个框作为种子，只补空缺帧；已有同 ID 的帧自动跳过、不覆盖。</p>
+          <p class="hint" id="trackHint">勾选一个或多个框作为种子，只补空缺帧；多人重叠时建议选 SAM 2.1：会用当前帧已有掩码作种子，并把同帧其他框作为负样本，减少串人。</p>
           <div class="range-row">
             <span>跟踪模型</span>
             <div class="seg" id="modelMode">
               <button class="seg-btn active" type="button" data-model="sam3" title="精度更高，8G 显存下速度较慢">SAM 3</button>
-              <button class="seg-btn" type="button" data-model="sam2" title="速度约为 SAM3 的数十倍，显存占用约 1GB">SAM 2.1</button>
+              <button class="seg-btn" type="button" data-model="sam2" title="速度约为 SAM3 的数十倍，显存占用约 1GB；多人重叠时建议用此模型">SAM 2.1</button>
             </div>
           </div>
           <div class="range-row" id="precisionRow">
@@ -281,6 +293,56 @@
           <button id="btnTrack" class="track-btn" type="button">
             <svg class="ic" aria-hidden="true"><use href="#i-target"></use></svg>
             <span>用选中框跟踪</span>
+          </button>
+        </section>
+
+        <section class="ins-section mask-panel" id="maskPanel">
+          <div class="ins-head">
+            <span class="eyebrow">分割掩码</span>
+            <span class="badge" id="maskBadge">0 个</span>
+          </div>
+          <p class="hint" id="maskHint">先标框再用「框 → 分割掩码」批量生成（SAM 2.1，显存约 1GB，适合 8G 显卡）；也可点「手动标注掩码」逐点手画。</p>
+          <div class="mask-manual-row">
+            <button id="btnManualMask" class="btn ghost small" type="button"
+              title="选中框后点击：手画多边形作为该框的掩码，保留框和 ID；未选中框则新建对象（新 ID）。至少 10 个点，双击 / 回车完成">
+              <svg class="ic" aria-hidden="true"><use href="#i-polygon"></use></svg>
+              <span>手动标注掩码</span>
+            </button>
+            <button id="btnManualMaskDone" class="btn ghost small" type="button" disabled>完成</button>
+            <button id="btnManualMaskCancel" class="btn ghost small danger" type="button" disabled>取消</button>
+          </div>
+          <p class="mask-manual-tip" id="manualMaskTip">选中框后手画：保留原框和 ID；未选中：新建 ID。</p>
+          <div class="mask-missing-row">
+            <button id="btnNextMissingMask" class="btn ghost small" type="button" title="按帧顺序跳到下一处没有掩码的框，并自动选中">
+              <span>缺掩码 <b id="missingMaskCount">0</b> · 下一处</span>
+            </button>
+            <button id="btnFillMissingMask" class="btn ghost small" type="button" disabled title="为当前选中框生成掩码，完成后自动跳到下一处缺掩码">
+              <span>补当前并跳下一处</span>
+            </button>
+          </div>
+          <div class="mask-neg-row">
+            <button id="btnNegPoint" class="btn ghost small" type="button" title="多人重叠、前面的人没标 ID 时：先点这里，在另一个人身上点 2~3 下（红点），再用 SAM 2.1 跟踪">点负样本</button>
+            <button id="btnClearNeg" class="btn ghost small" type="button" disabled>清除负点</button>
+            <span id="negPointInfo" class="mask-neg-info">0 个</span>
+          </div>
+          <label class="checkline mask-auto-line" title="开启后，勾选「矩形框 + 分割掩码」时每画一个框都会自动调用 SAM 2.1 生成掩码；逐框推理较慢">
+            <input type="checkbox" id="maskAuto">画框后自动生成掩码
+          </label>
+          <div class="range-row">
+            <span>生成范围</span>
+            <select id="maskScope" class="mini-select">
+              <option value="checked" selected>当前帧勾选框</option>
+              <option value="frame">当前帧全部框</option>
+              <option value="ids">所选 ID 全部帧（只补缺失）</option>
+            </select>
+          </div>
+          <div class="track-progress"><i id="maskProgress"></i></div>
+          <div class="track-status">
+            <span id="maskStatus">就绪</span>
+          </div>
+          <button id="btnMask" class="track-btn" type="button">
+            <svg class="ic" aria-hidden="true"><use href="#i-polygon"></use></svg>
+            <span>框 → 分割掩码</span>
           </button>
         </section>
 
@@ -463,14 +525,15 @@
   <div class="modal-box manage">
     <div class="manage-head">
       <div>
-        <h3>框批量管理</h3>
-        <p class="modal-sub">按范围改 ID、删除、新增与清理，所有操作可 Ctrl+Z 撤销</p>
+        <h3>批量管理</h3>
+        <p class="modal-sub">框与分割掩码分开管理，所有操作可 Ctrl+Z 撤销</p>
       </div>
       <button id="manageClose" class="btn ghost small" type="button">关闭</button>
     </div>
     <div class="tabs">
-      <button class="btn small active" type="button" data-tab="frame" id="tabFrame">当前帧（第 <span id="manageFrameNo">1</span> 帧）</button>
-      <button class="btn small" type="button" data-tab="ids" id="tabIds">全部 ID</button>
+      <button class="btn small active" type="button" data-tab="frame" id="tabFrame">当前帧框（第 <span id="manageFrameNo">1</span> 帧）</button>
+      <button class="btn small" type="button" data-tab="ids" id="tabIds">按 ID 管理框</button>
+      <button class="btn small" type="button" data-tab="masks" id="tabMasks">分割掩码批量管理</button>
     </div>
 
     <div id="manageFramePane">
@@ -479,7 +542,7 @@
           <thead>
             <tr>
               <th><input type="checkbox" id="frameAll" title="全选/全不选"></th>
-              <th>ID</th><th>X</th><th>Y</th><th>宽</th><th>高</th><th>操作</th>
+              <th>ID</th><th>类别</th><th>X</th><th>Y</th><th>宽</th><th>高</th><th>操作</th>
             </tr>
           </thead>
           <tbody id="manageFrameBody"></tbody>
@@ -520,15 +583,52 @@
           <input type="checkbox" id="scopeReplace"> 同帧已有目标 ID 时替换
         </label>
       </div>
+      <div class="manage-add">
+        <span class="manage-add-label">批量类别</span>
+        <input list="classList" id="idsBatchCls" placeholder="如 person" title="输入后应用到勾选的所有 ID">
+        <button id="idsBatchApply" class="btn primary small" type="button">应用到选中 ID</button>
+        <span id="idsSelInfo" class="muted">未选中</span>
+      </div>
       <div class="table-wrap">
         <table class="mt">
           <thead>
-            <tr><th>ID</th><th>框数</th><th>出现帧</th><th>范围内框数</th><th>改 ID</th><th>操作</th></tr>
+            <tr><th style="width:26px"><input type="checkbox" id="idsAllHead" title="全选/全不选"></th><th>ID</th><th>类别</th><th>框数</th><th>出现帧</th><th>范围内框数</th><th>改 ID</th><th>操作</th></tr>
           </thead>
           <tbody id="manageIdsBody"></tbody>
         </table>
       </div>
-      <p class="muted">「改 ID」「删除」只作用于上方所选范围；勾选「替换」时，若同一帧已存在目标 ID，会先用新 ID 替换该框。</p>
+      <p class="muted">勾选任意 ID 或全选后可批量改类别（未勾选时也可直接改单个 ID 的类别）；「改 ID」「改类别」「删除」只作用于上方所选范围；掩码请到「分割掩码批量管理」页操作。勾选「替换」时，若同一帧已存在目标 ID，会先用新 ID 替换该框。</p>
+    </div>
+
+    <div id="manageMasksPane" hidden>
+      <div class="scope-bar">
+        <span>处理范围</span>
+        <select id="maskScopeMode" class="mini-select">
+          <option value="all">全部帧</option>
+          <option value="current">当前帧</option>
+          <option value="range">指定帧范围</option>
+        </select>
+        <span id="maskScopeRangeWrap" hidden>
+          第 <input type="number" id="maskScopeFrom" min="1"> 至
+          <input type="number" id="maskScopeTo" min="1"> 帧
+        </span>
+        <span id="maskSummary" class="muted" style="margin-left:auto"></span>
+      </div>
+      <div class="manage-add">
+        <span class="manage-add-label">批量操作</span>
+        <button id="maskFillAllBtn" class="btn ghost small" type="button" title="只给范围内还没有掩码的框生成掩码">全部补缺失</button>
+        <button id="maskRedoAllBtn" class="btn ghost small" type="button" title="重新生成范围内所有框的掩码，会覆盖已有掩码">全部重算</button>
+        <button id="maskDeleteAllBtn" class="btn ghost small danger" type="button" title="删除范围内所有掩码，保留框和 ID">全部删掩码</button>
+      </div>
+      <div class="table-wrap">
+        <table class="mt">
+          <thead>
+            <tr><th>ID</th><th>类别</th><th>范围内框</th><th>掩码数</th><th>缺失</th><th>出现帧</th><th>操作</th></tr>
+          </thead>
+          <tbody id="manageMasksBody"></tbody>
+        </table>
+      </div>
+      <p class="muted">掩码批量操作只增删掩码，框和 ID 始终不变；「重算」会覆盖已有掩码。生成时使用 SAM 2.1，适合 8G 显卡。</p>
     </div>
     <p id="manageMsg" class="manage-msg"></p>
   </div>
@@ -624,6 +724,6 @@
   </div>
 </div>
 
-<script src="app.js?v=20261125-3"></script>
+<script src="app.js?v=20261207-1"></script>
 </body>
 </html>

@@ -14,13 +14,38 @@ if (-not $env:PYTHON) {
   }
 }
 if (-not $env:PYTHON -or -not (Test-Path $env:PYTHON)) {
-  if (-not (Test-Path $venvPy)) {
-    Write-Host "未找到 Python 依赖环境。" -ForegroundColor Yellow
-    Write-Host "请先双击「一键安装依赖.bat」完成安装。" -ForegroundColor Yellow
-    Read-Host "按回车退出"
-    exit 1
+  if (Test-Path $venvPy) { $env:PYTHON = $venvPy }
+}
+if (-not $env:PYTHON -or -not (Test-Path $env:PYTHON)) {
+  # 自动识别本机已装好 torch / sam2 / sam3 的 Python（PATH 中的 python 或 py 启动器）
+  $env:PYTHONPATH = Join-Path $root "third_party\sam3"
+  $candidates = @()
+  if (Get-Command python -ErrorAction SilentlyContinue) { $candidates += ,@('python') }
+  if (Get-Command py -ErrorAction SilentlyContinue) {
+    $candidates += ,@('py', '-3.12')
+    $candidates += ,@('py', '-3')
   }
-  $env:PYTHON = $venvPy
+  foreach ($c in $candidates) {
+    $exe = $c[0]
+    $pre = @($c | Select-Object -Skip 1)
+    & $exe @pre -c "import torch, sam2, sam3" 2>$null
+    if ($LASTEXITCODE -eq 0) {
+      $found = & $exe @pre -c "import sys; print(sys.executable)" 2>$null
+      $found = ($found | Select-Object -First 1)
+      if ($found) { $found = $found.Trim() }
+      if ($found -and (Test-Path $found)) {
+        $env:PYTHON = $found
+        Write-Host "已自动识别 Python AI 环境：$found" -ForegroundColor Green
+        break
+      }
+    }
+  }
+}
+if (-not $env:PYTHON -or -not (Test-Path $env:PYTHON)) {
+  Write-Host "未找到可用的 Python AI 环境（需要 torch / sam2 / sam3）。" -ForegroundColor Yellow
+  Write-Host "请先双击「一键安装依赖.bat」完成安装，或在 python-path.txt 写入已有 python.exe 的完整路径。" -ForegroundColor Yellow
+  Read-Host "按回车退出"
+  exit 1
 }
 
 if (-not (Test-Path (Join-Path $root "node_modules\express"))) {

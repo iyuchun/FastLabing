@@ -211,11 +211,26 @@ async function importDatasetZip(zipPath, options) {
     const framesDir = path.join(FRAMES_DIR, projectId);
     fs.mkdirSync(framesDir, { recursive: true });
 
+    // 类别映射：COCO category_id -> 类别名
+    const catList = Array.isArray(coco.data.categories) ? coco.data.categories : [];
+    const catNameById = new Map();
+    let defaultCat = '';
+    for (const c of catList) {
+      const name = String((c && c.name) || '').trim();
+      const id = Number(c && c.id);
+      if (!name || !Number.isFinite(id)) continue;
+      catNameById.set(id, name);
+      if (!defaultCat) defaultCat = name;
+    }
+    const defaultCategory = defaultCat || 'object';
+    const classSet = new Set();
+
     let width = 0;
     let height = 0;
     const files = [];
     const annotations = {};
     let boxTotal = 0;
+    let maskTotal = 0;
     let fallbackId = 0;
 
     for (let i = 0; i < resolved.length; i++) {
@@ -254,7 +269,42 @@ async function importDatasetZip(zipPath, options) {
         if (!(id >= 1)) id = Number(a.id);
         if (!(id >= 1)) id = ++fallbackId;
         id = Math.max(1, Math.round(id));
-        boxes.push({ id, x, y, w, h });
+
+        const cls = catNameById.get(Number(a.category_id)) || defaultCategory;
+        classSet.add(cls);
+
+        // 分割掩码：支持 COCO polygon（[[x1,y1,...]] 或扁平数组）以及 [[x,y],...]
+        let mask = [];
+        let flat = null;
+        const seg = a.segmentation;
+        if (Array.isArray(seg)) {
+          if (Array.isArray(seg[0])) flat = seg[0];
+          else if (typeof seg[0] === 'number') flat = seg;
+        }
+        if (Array.isArray(flat) && flat.length >= 6) {
+          for (let p = 0; p + 1 < flat.length; p += 2) {
+            let mx = Number(flat[p]), my = Number(flat[p + 1]);
+            if (!Number.isFinite(mx) || !Number.isFinite(my)) continue;
+            if (width > 0) mx = Math.max(0, Math.min(width - 1, mx));
+            if (height > 0) my = Math.max(0, Math.min(height - 1, my));
+            mask.push([Math.round(mx), Math.round(my)]);
+          }
+        } else if (Array.isArray(a.mask) && a.mask.length >= 3) {
+          for (const pt of a.mask) {
+            let mx, my;
+            if (Array.isArray(pt)) { mx = Number(pt[0]); my = Number(pt[1]); }
+            else { mx = Number(pt && pt.x); my = Number(pt && pt.y); }
+            if (!Number.isFinite(mx) || !Number.isFinite(my)) continue;
+            if (width > 0) mx = Math.max(0, Math.min(width - 1, mx));
+            if (height > 0) my = Math.max(0, Math.min(height - 1, my));
+            mask.push([Math.round(mx), Math.round(my)]);
+          }
+          if (mask.length < 3) mask = [];
+        }
+
+        const item = { id, x, y, w, h, cls };
+        if (mask.length >= 3) { item.mask = mask; maskTotal++; }
+        boxes.push(item);
       }
       if (boxes.length) {
         annotations[String(frameNo)] = boxes;
@@ -270,7 +320,7 @@ async function importDatasetZip(zipPath, options) {
     }
 
     const thumbs = await makeThumbs(framesDir, ext, files.length);
-    const catName = (Array.isArray(coco.data.categories) && coco.data.categories[0] && String(coco.data.categories[0].name || '').trim()) || 'object';
+    const catName = defaultCategory;
     const fps = Number(boxFps) > 0 ? Number(boxFps) : 10;
 
     const meta = {
@@ -289,6 +339,7 @@ async function importDatasetZip(zipPath, options) {
     fs.mkdirSync(PROJECTS_DIR, { recursive: true });
     fs.writeFileSync(path.join(PROJECTS_DIR, projectId + '.json'), JSON.stringify({
       categoryName: catName,
+      classes: Array.from(classSet),
       annotations,
       imported: true,
       importedAt: Date.now(),
@@ -303,10 +354,12 @@ async function importDatasetZip(zipPath, options) {
       name,
       frames: files.length,
       boxes: boxTotal,
+      masks: maskTotal,
       width,
       height,
       fps,
       categoryName: catName,
+      classes: Array.from(classSet),
       skippedImages: images.length - resolved.length,
       skippedAnnotations: coco.data.annotations.length - boxTotal
     };
